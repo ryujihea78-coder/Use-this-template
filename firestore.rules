@@ -1,0 +1,101 @@
+rules_version = '2';
+
+// Firebase 콘솔 → Firestore Database → 규칙 탭에 붙여 넣고 게시합니다(DAY 34 · 35와 같은 자리)
+// 글자 수는 src/models/의 규칙과 같게 둡니다. 예시 데이터 모드는 src/api/memory/rules.ts가 같은 일을 합니다.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+    function isMe(userId) {
+      return signedIn() && request.auth.uid == userId;
+    }
+    function textOk(value, max) {
+      return value is string && value.size() > 0 && value.size() <= max;
+    }
+    function urlOk(value) {
+      return textOk(value, 2000) && value.matches('https://.+');
+    }
+    // 새로 만든 문서 — 만든 사람이 나이고, 만든 때가 서버 시각(serverTimestamp)
+    function createdByMe() {
+      return isMe(request.resource.data.userId) && request.resource.data.createdAt == request.time;
+    }
+    // 고치기 — 만든 사람만, 만든 사람 · 만든 때는 그대로
+    function updatedByOwner() {
+      return isMe(resource.data.userId)
+        && request.resource.data.userId == resource.data.userId
+        && request.resource.data.createdAt == resource.data.createdAt;
+    }
+    // 고치기에서 바꾸지 않는 필드(예 : 댓글의 postId)
+    function keeps(field) {
+      return request.resource.data[field] == resource.data[field];
+    }
+    function postOf(postId) {
+      return get(/databases/$(database)/documents/posts/$(postId));
+    }
+    function albumOf(albumId) {
+      return get(/databases/$(database)/documents/albums/$(albumId));
+    }
+
+    // 사람 — 누구나 읽고, 자기 프로필만 만들고 고침(가입할 때 src/api/firebase/auth.ts가 만듦)
+    match /users/{userId} {
+      allow read: if true;
+      allow create, update: if isMe(userId)
+        && request.resource.data.keys().hasOnly(['name', 'username'])
+        && textOk(request.resource.data.name, 50)
+        && textOk(request.resource.data.username, 30);
+    }
+
+    // 글 — 누구나 읽고, 쓰기 · 고치기 · 지우기는 자기 글만
+    match /posts/{postId} {
+      function validPost(data) {
+        return data.keys().hasOnly(['userId', 'title', 'body', 'createdAt'])
+          && textOk(data.title, 100)
+          && textOk(data.body, 10000);
+      }
+      allow read: if true;
+      allow create: if createdByMe() && validPost(request.resource.data);
+      allow update: if updatedByOwner() && validPost(request.resource.data);
+      allow delete: if isMe(resource.data.userId);
+    }
+
+    // 댓글 — 누구나 읽고, 로그인하면 있는 글에 씀. 고치기는 쓴 사람, 지우기는 쓴 사람 또는 글 쓴 사람
+    match /comments/{commentId} {
+      function validComment(data) {
+        return data.keys().hasOnly(['postId', 'userId', 'body', 'createdAt']) && textOk(data.body, 1000);
+      }
+      allow read: if true;
+      allow create: if createdByMe()
+        && validComment(request.resource.data)
+        && exists(/databases/$(database)/documents/posts/$(request.resource.data.postId));
+      allow update: if updatedByOwner() && keeps('postId') && validComment(request.resource.data);
+      allow delete: if isMe(resource.data.userId) || isMe(postOf(resource.data.postId).data.userId);
+    }
+
+    // 앨범 — 누구나 읽고, 만들기 · 이름 고치기 · 지우기는 자기 앨범만
+    match /albums/{albumId} {
+      function validAlbum(data) {
+        return data.keys().hasOnly(['userId', 'title', 'createdAt']) && textOk(data.title, 100);
+      }
+      allow read: if true;
+      allow create: if createdByMe() && validAlbum(request.resource.data);
+      allow update: if updatedByOwner() && validAlbum(request.resource.data);
+      allow delete: if isMe(resource.data.userId);
+    }
+
+    // 사진 — 누구나 읽고, 앨범 주인만 더하고 고치고 지움. 이미지는 주소(https://…)만 저장
+    match /photos/{photoId} {
+      function validPhoto(data) {
+        return data.keys().hasOnly(['albumId', 'userId', 'title', 'url', 'createdAt'])
+          && textOk(data.title, 100)
+          && urlOk(data.url);
+      }
+      allow read: if true;
+      allow create: if createdByMe()
+        && validPhoto(request.resource.data)
+        && isMe(albumOf(request.resource.data.albumId).data.userId);
+      allow update: if updatedByOwner() && keeps('albumId') && validPhoto(request.resource.data);
+      allow delete: if isMe(resource.data.userId);
+    }
+  }
+}
